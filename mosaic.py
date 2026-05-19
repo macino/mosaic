@@ -7,6 +7,7 @@ from pathlib import Path
 
 CONTENT_DIR = Path(__file__).parent / "content"
 APP_TITLE   = 'MOSAIC'
+FLAT_FILE   = None
 
 BORDERS = {
     'single': {'top': '─', 'bottom': '─', 'left': '│', 'right': '│',
@@ -64,7 +65,7 @@ HELP_TEXT = {
     'content': [
         '  KEYBOARD',
         '  ↑↓      scroll',
-        '  ←→      prev/next subsection',
+        '  ←→      prev/next sibling',
         '  Esc     back',
         '  ?       this help',
         '  q       quit',
@@ -78,7 +79,6 @@ HELP_TEXT = {
 # --- frontmatter + style ---
 
 def parse_frontmatter(text):
-    """Return (fm_dict, remaining_text). Splits on first ---...--- block."""
     if not text.startswith('---'):
         return {}, text
     parts = text.split('---', 2)
@@ -96,11 +96,23 @@ def parse_frontmatter(text):
         remaining = remaining[1:]
     return fm, remaining
 
+def parse_style_comment(line):
+    """Parse <!-- style: X; style.fg: Y --> into fm dict."""
+    m = re.match(r'<!--\s*(.+?)\s*-->', line.strip())
+    if not m:
+        return {}
+    fm = {}
+    for part in m.group(1).split(';'):
+        part = part.strip()
+        if ':' in part:
+            k, _, v = part.partition(':')
+            fm[k.strip()] = v.strip()
+    return fm
+
 def resolve_style(label):
     return STYLES.get(label, STYLES['default'])
 
 def resolve_style_from_fm(fm):
-    """Merge frontmatter style fields over named preset base."""
     base = dict(resolve_style(fm.get('style', 'default')))
     for key, val in fm.items():
         if key.startswith('style.'):
@@ -128,10 +140,9 @@ def normal_attr():
     return get_pair(curses.COLOR_WHITE, -1)
 
 
-# --- filesystem discovery ---
+# --- filesystem discovery (dir mode) ---
 
 def discover_tree(content_dir):
-    """Scan content_dir subdirs, build runtime tree from index.md frontmatter."""
     tree = {}
     for section_dir in sorted(content_dir.iterdir()):
         if not section_dir.is_dir():
@@ -169,7 +180,94 @@ def discover_tree(content_dir):
     return tree
 
 
-# --- content helpers ---
+# --- flat file parser ---
+
+def parse_flat_md(path):
+    """Parse a single .md file into (app_title, [node]).
+
+    H1 = app title. H2+ become a recursive node tree.
+    Node: {title, style, preview:[str], content:str, children:[node]|None}
+    Per-heading style: HTML comment on the first line after the heading.
+      <!-- style: CYAN; style.bg: BLACK; style.border: bold -->
+    Preview vs detail split: --- separator in the heading body.
+    """
+    text = path.read_text()
+    fm, body = parse_frontmatter(text)
+    app_title = fm.get('title', path.stem.replace('-', ' ').upper())
+
+    lines = body.split('\n')
+    sections = []   # [(level, title, style_fm, body_lines)]
+    current = None
+
+    for line in lines:
+        m = re.match(r'^(#{1,6})\s+(.*)', line)
+        if m:
+            level = len(m.group(1))
+            heading_title = m.group(2).strip()
+            if level == 1:
+                app_title = heading_title
+                if current is not None:
+                    sections.append(current)
+                current = None
+                continue
+            if current is not None:
+                sections.append(current)
+            current = [level, heading_title, {}, []]
+        elif current is not None:
+            stripped = line.strip()
+            if not current[3] and stripped.startswith('<!--') and stripped.endswith('-->'):
+                current[2] = parse_style_comment(stripped)
+            else:
+                current[3].append(line)
+
+    if current is not None:
+        sections.append(current)
+
+    def make_node(level, title, style_fm, body_lines):
+        body = '\n'.join(body_lines).strip()
+        style = resolve_style_from_fm(style_fm)
+        sep = '\n---\n'
+        if sep in body:
+            pre, _, content = body.partition(sep)
+        else:
+            pre, content = '', body
+        preview = [l for l in pre.strip().split('\n') if l.strip()]
+        return {'title': title, 'style': style, 'preview': preview,
+                'content': content.strip(), 'children': None}
+
+    root_children = []
+    stack = []  # [level, node, children_list]
+
+    for sec_level, sec_title, sec_fm, sec_lines in sections:
+        node = make_node(sec_level, sec_title, sec_fm, sec_lines)
+        while stack and stack[-1][0] >= sec_level:
+            _, popped_node, popped_children = stack.pop()
+            if popped_children:
+                popped_node['children'] = popped_children
+        if stack:
+            stack[-1][2].append(node)
+        else:
+            root_children.append(node)
+        stack.append([sec_level, node, []])
+
+    while stack:
+        _, node, children = stack.pop()
+        if children:
+            node['children'] = children
+
+    return app_title, root_children
+
+
+def collect_flat_styles(nodes):
+    result = []
+    for node in nodes:
+        result.append(node['style'])
+        if node['children']:
+            result.extend(collect_flat_styles(node['children']))
+    return result
+
+
+# --- content helpers (dir mode) ---
 
 def load_content(section, subsection):
     path = CONTENT_DIR / section / f"{subsection}.md"
@@ -199,7 +297,7 @@ def md_to_lines(text):
 
 # --- drawing primitives ---
 
-def init_colors(tree=None):
+def init_colors(tree=None, extra_styles=None):
     curses.start_color()
     curses.use_default_colors()
     pair_idx = 1
@@ -209,6 +307,8 @@ def init_colors(tree=None):
             all_styles.append(sec['style'])
             for sub in sec['subsections']:
                 all_styles.append(sub['style'])
+    if extra_styles:
+        all_styles.extend(extra_styles)
     for style in all_styles:
         key = (style['fg'], style['bg'])
         if key not in _COLOR_PAIRS:
@@ -258,21 +358,109 @@ def fill_tile(win, y, x, h, w, fill_char, attr):
         safe_addstr(win, y + dy, x + 1, row, attr)
 
 
+# --- markdown renderer (shared) ---
+
+def parse_inline(text, base, bold, code):
+    segments = []
+    pos = 0
+    for m in re.finditer(r'\*\*(.+?)\*\*|\*(.+?)\*|`(.+?)`', text):
+        if m.start() > pos:
+            segments.append((text[pos:m.start()], base))
+        if m.group(1) is not None:
+            segments.append((m.group(1), bold))
+        elif m.group(2) is not None:
+            segments.append((m.group(2), base | curses.A_UNDERLINE))
+        else:
+            segments.append((m.group(3), code))
+        pos = m.end()
+    if pos < len(text):
+        segments.append((text[pos:], base))
+    return segments or [(text, base)]
+
+def draw_segments(win, y, x0, segments, max_x):
+    x = x0
+    for text, attr in segments:
+        if x >= max_x - 1:
+            break
+        avail = max_x - x - 1
+        try:
+            win.addstr(y, x, text[:avail], attr)
+        except curses.error:
+            pass
+        x += len(text)
+
+def _render_md_body(win, lines, scroll, style, max_y, max_x, y_start=3):
+    """Render markdown into win starting at y_start. Returns clamped scroll."""
+    attr = style_attr(style)
+    plain = get_pair(style['fg'], style['bg'])
+    code_attr = attr | curses.A_REVERSE
+
+    avail = max_y - y_start - 1
+    max_scroll = max(0, len(lines) - avail)
+    scroll = min(scroll, max_scroll)
+
+    in_code = False
+    for i in range(avail):
+        idx = scroll + i
+        if idx >= len(lines):
+            break
+        line = lines[idx]
+        y = y_start + i
+
+        if line.startswith('```'):
+            in_code = not in_code
+            safe_addstr(win, y, 0, '  ' + '─' * min(max_x - 3, 36), attr)
+            continue
+        if in_code:
+            safe_addstr(win, y, 4, line, plain)
+            continue
+        if re.match(r'^[-*_=]{3,}$', line.strip()):
+            safe_addstr(win, y, 0, '─' * (max_x - 1), attr)
+            continue
+        if line.startswith('# '):
+            safe_addstr(win, y, 0, (' ' + line[2:])[:max_x - 1], attr | curses.A_BOLD | curses.A_REVERSE)
+            continue
+        if line.startswith('## '):
+            draw_segments(win, y, 0, parse_inline(line[3:], attr | curses.A_BOLD, attr | curses.A_BOLD, code_attr), max_x)
+            continue
+        if line.startswith('### '):
+            draw_segments(win, y, 2, parse_inline(line[4:], plain | curses.A_BOLD, plain | curses.A_BOLD, code_attr), max_x)
+            continue
+        if line.startswith('> '):
+            safe_addstr(win, y, 0, '│', attr)
+            draw_segments(win, y, 2, parse_inline(line[2:], plain, plain | curses.A_BOLD, code_attr), max_x)
+            continue
+        m = re.match(r'^(\s*)[*\-+] (.+)', line)
+        if m:
+            indent = len(m.group(1))
+            safe_addstr(win, y, indent, '•', attr)
+            draw_segments(win, y, indent + 2, parse_inline(m.group(2), plain, plain | curses.A_BOLD, code_attr), max_x)
+            continue
+        m = re.match(r'^(\s*)(\d+[.)]) (.+)', line)
+        if m:
+            indent = len(m.group(1))
+            safe_addstr(win, y, indent, m.group(2), attr)
+            draw_segments(win, y, indent + len(m.group(2)) + 1, parse_inline(m.group(3), plain, plain | curses.A_BOLD, code_attr), max_x)
+            continue
+        if line:
+            draw_segments(win, y, 0, parse_inline(line, plain, plain | curses.A_BOLD, code_attr), max_x)
+
+    return scroll
+
+
 # --- draw views ---
 
 def draw_help(win, mode):
     max_y, max_x = win.getmaxyx()
-    lines = HELP_TEXT.get(mode, [])
+    lines = HELP_TEXT.get(mode, HELP_TEXT['section'])
     w = max(len(l) for l in lines) + 4 if lines else 20
     h = len(lines) + 4
     y0 = max(0, (max_y - h) // 2)
     x0 = max(0, (max_x - w) // 2)
     normal = normal_attr()
     bold = normal | curses.A_BOLD
-
     fill_tile(win, y0, x0, h, w, ' ', bold)
     draw_box(win, y0, x0, h, w, BORDERS['bold'], bold)
-
     header = ' Help '
     safe_addstr(win, y0, x0 + (w - len(header)) // 2, header, bold | curses.A_REVERSE)
     for i, line in enumerate(lines):
@@ -367,36 +555,6 @@ def draw_section_grid(win, section, selected):
 
     win.refresh()
 
-def parse_inline(text, base, bold, code):
-    """Split text into (str, attr) segments: **bold**, *italic*, `code`."""
-    segments = []
-    pos = 0
-    for m in re.finditer(r'\*\*(.+?)\*\*|\*(.+?)\*|`(.+?)`', text):
-        if m.start() > pos:
-            segments.append((text[pos:m.start()], base))
-        if m.group(1) is not None:
-            segments.append((m.group(1), bold))
-        elif m.group(2) is not None:
-            segments.append((m.group(2), base | curses.A_UNDERLINE))
-        else:
-            segments.append((m.group(3), code))
-        pos = m.end()
-    if pos < len(text):
-        segments.append((text[pos:], base))
-    return segments or [(text, base)]
-
-def draw_segments(win, y, x0, segments, max_x):
-    x = x0
-    for text, attr in segments:
-        if x >= max_x - 1:
-            break
-        avail = max_x - x - 1
-        try:
-            win.addstr(y, x, text[:avail], attr)
-        except curses.error:
-            pass
-        x += len(text)
-
 def draw_content(win, section, subsection_id, scroll):
     win.erase()
     max_y, max_x = win.getmaxyx()
@@ -411,7 +569,6 @@ def draw_content(win, section, subsection_id, scroll):
     attr = style_attr(style)
     plain = get_pair(style['fg'], style['bg'])
     normal = normal_attr()
-    code_attr = attr | curses.A_REVERSE
     win.bkgd(' ', plain)
 
     content = load_content(section, subsection_id)
@@ -421,75 +578,239 @@ def draw_content(win, section, subsection_id, scroll):
     safe_addstr(win, 1, 2, f"{sec['title']} › {subsection_id}", attr | curses.A_REVERSE)
     safe_addstr(win, 2, 0, '═' * max_x, attr)
 
+    scroll = _render_md_body(win, lines, scroll, style, max_y, max_x)
+
     avail = max_y - 4
-    max_scroll = max(0, len(lines) - avail)
-    scroll = min(scroll, max_scroll)
-
-    in_code = False
-    for i in range(avail):
-        idx = scroll + i
-        if idx >= len(lines):
-            break
-        line = lines[idx]
-        y = 3 + i
-
-        if line.startswith('```'):
-            in_code = not in_code
-            safe_addstr(win, y, 0, '  ' + '─' * min(max_x - 3, 36), attr)
-            continue
-
-        if in_code:
-            safe_addstr(win, y, 4, line, plain)
-            continue
-
-        if re.match(r'^[-*_=]{3,}$', line.strip()):
-            safe_addstr(win, y, 0, '─' * (max_x - 1), attr)
-            continue
-
-        if line.startswith('# '):
-            safe_addstr(win, y, 0, (' ' + line[2:])[:max_x - 1], attr | curses.A_BOLD | curses.A_REVERSE)
-            continue
-
-        if line.startswith('## '):
-            draw_segments(win, y, 0, parse_inline(line[3:], attr | curses.A_BOLD, attr | curses.A_BOLD, code_attr), max_x)
-            continue
-
-        if line.startswith('### '):
-            draw_segments(win, y, 2, parse_inline(line[4:], plain | curses.A_BOLD, plain | curses.A_BOLD, code_attr), max_x)
-            continue
-
-        if line.startswith('> '):
-            safe_addstr(win, y, 0, '│', attr)
-            draw_segments(win, y, 2, parse_inline(line[2:], plain, plain | curses.A_BOLD, code_attr), max_x)
-            continue
-
-        m = re.match(r'^(\s*)[*\-+] (.+)', line)
-        if m:
-            indent = len(m.group(1))
-            safe_addstr(win, y, indent, '•', attr)
-            draw_segments(win, y, indent + 2, parse_inline(m.group(2), plain, plain | curses.A_BOLD, code_attr), max_x)
-            continue
-
-        m = re.match(r'^(\s*)(\d+[.)]) (.+)', line)
-        if m:
-            indent = len(m.group(1))
-            safe_addstr(win, y, indent, m.group(2), attr)
-            draw_segments(win, y, indent + len(m.group(2)) + 1, parse_inline(m.group(3), plain, plain | curses.A_BOLD, code_attr), max_x)
-            continue
-
-        if line:
-            draw_segments(win, y, 0, parse_inline(line, plain, plain | curses.A_BOLD, code_attr), max_x)
-
     safe_addstr(win, max_y - 2, 0, '─' * max_x, attr)
     scroll_info = f' ({scroll+1}–{min(scroll+avail, len(lines))}/{len(lines)})' if len(lines) > avail else ''
     nav = f'[↑↓] scroll  [←→] subsection  [Esc] back  [?] help  [q] quit{scroll_info}'
     safe_addstr(win, max_y - 1, 0, nav, normal)
 
     win.refresh()
+    return scroll
+
+
+# --- flat mode views ---
+
+def draw_flat_grid(win, nodes, title, header_style, selected):
+    win.erase()
+    max_y, max_x = win.getmaxyx()
+    normal = normal_attr()
+
+    header_attr = style_attr(header_style) | curses.A_REVERSE
+    title_str = f'  {title}  '
+    keys = '[↑↓←→] navigate  [Enter] open  [Esc] back  [?] help  [q] quit'
+    safe_addstr(win, 0, (max_x - len(title_str)) // 2, title_str, header_attr)
+    safe_addstr(win, 1, (max_x - len(keys)) // 2, keys, normal)
+
+    cols = 2
+    rows = max(1, (len(nodes) + cols - 1) // cols)
+    h_tile = max(4, (max_y - 3) // rows)
+    w_tile = max_x // cols
+
+    for idx, node in enumerate(nodes):
+        row = idx // cols
+        col = idx % cols
+        y = 2 + row * h_tile
+        x = col * w_tile
+        sel = (idx == selected)
+
+        style = node['style']
+        attr = style_attr(style)
+        bchars = resolve_border(style)
+
+        fill_tile(win, y, x, h_tile, w_tile, style['fill'], attr)
+        draw_box(win, y, x, h_tile, w_tile, bchars, attr)
+
+        sel_attr = attr | (curses.A_REVERSE if sel else 0)
+        safe_addstr(win, y + 1, x + 2, node['title'], sel_attr)
+        safe_addstr(win, y + 2, x + 1, '─' * (w_tile - 2), attr)
+
+        plain = get_pair(style['fg'], style['bg'])
+        for i, line in enumerate(node['preview'][:h_tile - 5]):
+            safe_addstr(win, y + 3 + i, x + 2, line[:w_tile - 4], plain)
+
+        if sel:
+            safe_addstr(win, y + h_tile - 2, x + 2, '[Enter]', attr)
+
+    win.refresh()
+
+def draw_flat_content(win, node, parent_title, scroll):
+    win.erase()
+    max_y, max_x = win.getmaxyx()
+
+    style = node['style']
+    attr = style_attr(style)
+    plain = get_pair(style['fg'], style['bg'])
+    normal = normal_attr()
+    win.bkgd(' ', plain)
+
+    lines = md_to_lines(node.get('content', '') or '')
+
+    safe_addstr(win, 0, 0, '═' * max_x, attr)
+    header = f"{parent_title} › {node['title']}" if parent_title else node['title']
+    safe_addstr(win, 1, 2, header, attr | curses.A_REVERSE)
+    safe_addstr(win, 2, 0, '═' * max_x, attr)
+
+    scroll = _render_md_body(win, lines, scroll, style, max_y, max_x)
+
+    avail = max_y - 4
+    safe_addstr(win, max_y - 2, 0, '─' * max_x, attr)
+    scroll_info = f' ({scroll+1}–{min(scroll+avail, len(lines))}/{len(lines)})' if len(lines) > avail else ''
+    nav = f'[↑↓] scroll  [←→] sibling  [Esc] back  [?] help  [q] quit{scroll_info}'
+    safe_addstr(win, max_y - 1, 0, nav, normal)
+
+    win.refresh()
+    return scroll
+
+
+# --- flat mode nav loop ---
+
+def run_flat(stdscr):
+    global APP_TITLE
+    app_title, root_nodes = parse_flat_md(FLAT_FILE)
+    APP_TITLE = app_title
+
+    if not root_nodes:
+        return
+
+    init_colors(extra_styles=collect_flat_styles(root_nodes))
+
+    # nav stack: parallel lists for nodes, selected index, title, style
+    nav_nodes  = [root_nodes]
+    nav_sel    = [0]
+    nav_titles = [app_title]
+    nav_styles = [STYLES['default']]
+
+    content_mode = False
+    content_node = None
+    scroll = 0
+    show_help = False
+
+    while True:
+        max_y, max_x = stdscr.getmaxyx()
+        nodes  = nav_nodes[-1]
+        sel    = nav_sel[-1]
+        title  = nav_titles[-1]
+        hstyle = nav_styles[-1]
+
+        if content_mode:
+            scroll = draw_flat_content(stdscr, content_node, title, scroll)
+        else:
+            draw_flat_grid(stdscr, nodes, title, hstyle, sel)
+
+        if show_help:
+            draw_help(stdscr, 'content' if content_mode else 'section')
+
+        key = stdscr.getch()
+
+        if show_help:
+            show_help = False
+            continue
+        if key == ord('?'):
+            show_help = True
+            continue
+
+        if content_mode:
+            if key == ord('q'):
+                break
+            elif key == 27:
+                content_mode = False
+                scroll = 0
+            elif key == curses.KEY_UP:
+                scroll = max(0, scroll - 3)
+            elif key == curses.KEY_DOWN:
+                scroll += 3
+            elif key == curses.KEY_LEFT:
+                if sel > 0:
+                    nav_sel[-1] = sel - 1
+                    content_node = nodes[sel - 1]
+                    scroll = 0
+            elif key == curses.KEY_RIGHT:
+                if sel < len(nodes) - 1:
+                    nav_sel[-1] = sel + 1
+                    content_node = nodes[sel + 1]
+                    scroll = 0
+            elif key == curses.KEY_MOUSE:
+                try:
+                    _, mx, my, _, bstate = curses.getmouse()
+                    if bstate & curses.BUTTON4_PRESSED:
+                        scroll = max(0, scroll - 3)
+                    elif bstate & curses.BUTTON5_PRESSED:
+                        scroll += 3
+                except curses.error:
+                    pass
+        else:
+            n = len(nodes)
+            cols = 2
+
+            if key == ord('q'):
+                break
+            elif key == 27:
+                if len(nav_nodes) > 1:
+                    nav_nodes.pop(); nav_sel.pop()
+                    nav_titles.pop(); nav_styles.pop()
+                else:
+                    break
+            elif key == curses.KEY_LEFT:
+                nav_sel[-1] = (sel - 1) % n
+            elif key == curses.KEY_RIGHT:
+                nav_sel[-1] = (sel + 1) % n
+            elif key == curses.KEY_UP:
+                nav_sel[-1] = max(0, sel - cols)
+            elif key == curses.KEY_DOWN:
+                nav_sel[-1] = min(n - 1, sel + cols)
+            elif key in (10, 13, curses.KEY_ENTER):
+                node = nodes[sel]
+                if node['children']:
+                    nav_nodes.append(node['children'])
+                    nav_sel.append(0)
+                    nav_titles.append(node['title'])
+                    nav_styles.append(node['style'])
+                else:
+                    content_mode = True
+                    content_node = node
+                    scroll = 0
+            elif key == curses.KEY_MOUSE:
+                try:
+                    _, mx, my, _, bstate = curses.getmouse()
+                    if bstate & curses.BUTTON1_CLICKED and my >= 2:
+                        rows = max(1, (len(nodes) + cols - 1) // cols)
+                        h_tile = max(4, (max_y - 3) // rows)
+                        w_tile = max_x // cols
+                        col_click = min(mx // w_tile, cols - 1)
+                        row_click = (my - 2) // h_tile
+                        idx = row_click * cols + col_click
+                        if 0 <= idx < len(nodes):
+                            node = nodes[idx]
+                            nav_sel[-1] = idx
+                            if node['children']:
+                                nav_nodes.append(node['children'])
+                                nav_sel.append(0)
+                                nav_titles.append(node['title'])
+                                nav_styles.append(node['style'])
+                            else:
+                                content_mode = True
+                                content_node = node
+                                scroll = 0
+                except curses.error:
+                    pass
 
 
 def main(stdscr):
     global TREE, APP_TITLE
+
+    try:
+        curses.set_escdelay(10)
+    except AttributeError:
+        pass
+    stdscr.keypad(True)
+    curses.curs_set(0)
+    curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
+
+    if FLAT_FILE:
+        run_flat(stdscr)
+        return
 
     TREE = discover_tree(CONTENT_DIR)
 
@@ -498,15 +819,7 @@ def main(stdscr):
         fm, _ = parse_frontmatter(root_index.read_text())
         APP_TITLE = fm.get('title', 'MOSAIC')
 
-    try:
-        curses.set_escdelay(10)
-    except AttributeError:
-        pass
-
     init_colors(TREE)
-    stdscr.keypad(True)
-    curses.curs_set(0)
-    curses.mousemask(curses.ALL_MOUSE_EVENTS | curses.REPORT_MOUSE_POSITION)
 
     mode = 'main'
     section_idx = 0
@@ -526,7 +839,7 @@ def main(stdscr):
         elif mode == 'content':
             section = sections[section_idx]
             subsection_id = TREE[section]['subsections'][subsection_idx]['id']
-            draw_content(stdscr, section, subsection_id, scroll)
+            scroll = draw_content(stdscr, section, subsection_id, scroll)
 
         if show_help:
             draw_help(stdscr, mode)
@@ -536,7 +849,6 @@ def main(stdscr):
         if show_help:
             show_help = False
             continue
-
         if key == ord('?'):
             show_help = True
             continue
@@ -635,10 +947,20 @@ if __name__ == '__main__':
     import os
     os.environ.setdefault('ESCDELAY', '25')
     if len(sys.argv) > 1:
-        CONTENT_DIR = Path(sys.argv[1]).resolve()
-    if not CONTENT_DIR.exists():
-        print(f"mosaic: content directory not found: {CONTENT_DIR}", file=sys.stderr)
-        print(f"usage: python3 mosaic.py [content_dir]", file=sys.stderr)
+        p = Path(sys.argv[1]).resolve()
+        if p.suffix == '.md':
+            FLAT_FILE = p
+            if not p.exists():
+                print(f"mosaic: file not found: {p}", file=sys.stderr)
+                sys.exit(1)
+        else:
+            CONTENT_DIR = p
+            if not CONTENT_DIR.exists():
+                print(f"mosaic: content directory not found: {CONTENT_DIR}", file=sys.stderr)
+                print(f"usage: mosaic [content_dir|file.md]", file=sys.stderr)
+                sys.exit(1)
+    elif not CONTENT_DIR.exists():
+        print(f"mosaic: default content not found: {CONTENT_DIR}", file=sys.stderr)
         sys.exit(1)
     try:
         curses.wrapper(main)

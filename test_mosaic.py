@@ -268,6 +268,94 @@ def test_load_content_strips_frontmatter():
         assert '# Actual Content' in result
 
 
+# --- flat file parser tests ---
+
+def test_parse_style_comment_basic():
+    fm = mosaic.parse_style_comment('<!-- style: CYAN; style.bg: BLACK -->')
+    assert fm['style'] == 'CYAN'
+    assert fm['style.bg'] == 'BLACK'
+
+def test_parse_style_comment_empty():
+    assert mosaic.parse_style_comment('not a comment') == {}
+
+def test_parse_style_comment_single():
+    fm = mosaic.parse_style_comment('<!-- style: RED -->')
+    assert fm['style'] == 'RED'
+
+def test_parse_flat_md_titles():
+    with tempfile.NamedTemporaryFile(suffix='.md', mode='w', delete=False) as f:
+        f.write("# My App\n\n## Alpha\nPreview A\n\n## Beta\nPreview B\n")
+        path = Path(f.name)
+    try:
+        title, nodes = mosaic.parse_flat_md(path)
+        assert title == 'My App'
+        assert len(nodes) == 2
+        assert nodes[0]['title'] == 'Alpha'
+        assert nodes[1]['title'] == 'Beta'
+    finally:
+        path.unlink()
+
+def test_parse_flat_md_preview_split():
+    with tempfile.NamedTemporaryFile(suffix='.md', mode='w', delete=False) as f:
+        f.write("## Tile\nShort preview.\n---\nFull content here.\n")
+        path = Path(f.name)
+    try:
+        _, nodes = mosaic.parse_flat_md(path)
+        assert 'Short preview.' in nodes[0]['preview']
+        assert 'Full content here.' in nodes[0]['content']
+    finally:
+        path.unlink()
+
+def test_parse_flat_md_nested():
+    with tempfile.NamedTemporaryFile(suffix='.md', mode='w', delete=False) as f:
+        f.write("## Parent\n\n### Child One\nContent 1\n\n### Child Two\nContent 2\n")
+        path = Path(f.name)
+    try:
+        _, nodes = mosaic.parse_flat_md(path)
+        assert len(nodes) == 1
+        parent = nodes[0]
+        assert parent['title'] == 'Parent'
+        assert parent['children'] is not None
+        assert len(parent['children']) == 2
+        assert parent['children'][0]['title'] == 'Child One'
+        assert parent['children'][1]['title'] == 'Child Two'
+    finally:
+        path.unlink()
+
+def test_parse_flat_md_leaf_has_no_children():
+    with tempfile.NamedTemporaryFile(suffix='.md', mode='w', delete=False) as f:
+        f.write("## Solo\nJust content, no sub-headings.\n")
+        path = Path(f.name)
+    try:
+        _, nodes = mosaic.parse_flat_md(path)
+        assert nodes[0]['children'] is None
+    finally:
+        path.unlink()
+
+def test_parse_flat_md_style_comment():
+    with tempfile.NamedTemporaryFile(suffix='.md', mode='w', delete=False) as f:
+        f.write("## Tile\n<!-- style: CYAN -->\nBody text.\n")
+        path = Path(f.name)
+    try:
+        _, nodes = mosaic.parse_flat_md(path)
+        assert nodes[0]['style']['fg'] == curses_stub.COLOR_CYAN
+    finally:
+        path.unlink()
+
+def test_collect_flat_styles():
+    nodes = [
+        {'style': {'fg': 1, 'bg': -1}, 'children': [
+            {'style': {'fg': 2, 'bg': -1}, 'children': None},
+        ]},
+        {'style': {'fg': 3, 'bg': -1}, 'children': None},
+    ]
+    styles = mosaic.collect_flat_styles(nodes)
+    assert len(styles) == 3
+    assert styles[0]['fg'] == 1
+    assert styles[1]['fg'] == 2
+    assert styles[2]['fg'] == 3
+
+
 if __name__ == '__main__':
     tests = [v for k, v in sorted(globals().items()) if k.startswith('test_')]
     passed = failed = 0
