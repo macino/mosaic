@@ -5,21 +5,25 @@ Terminal tile presenter for structured markdown content.
 Navigate a hierarchy of sections → tiles → detail views. Everything — structure, titles, colors, borders, fills — is declared in markdown files. The renderer has zero domain knowledge.
 
 ```
-python3 mosaic.py [content_dir]
+mosaic [content_dir]
 ```
 
 ---
 
+## Install
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/macino/mosaic/main/install.sh | sh
+```
+
+Installs to `~/.local/bin/mosaic`. Requires Python 3.6+, Unix/Linux/macOS.
+
 ## Quick start
 
 ```bash
-git clone git@github.com:macino/mosaic.git
-cd mosaic
-python3 mosaic.py            # runs built-in demo (content/)
-python3 mosaic.py ~/my/docs  # run your own content
+mosaic                # runs built-in demo
+mosaic ~/my/docs      # your own content
 ```
-
-Requirements: Python 3.6+, Unix/Linux/macOS (curses).
 
 ---
 
@@ -254,7 +258,7 @@ The renderer replaces the entire body with the referenced file's content (frontm
 2. Create sections: `mkdir ~/my-mosaic/section-one`
 3. Add `index.md` to each section
 4. Add subsection `.md` files
-5. Run: `python3 /path/to/mosaic.py ~/my-mosaic`
+5. Run: `mosaic ~/my-mosaic`
 
 Minimal example:
 
