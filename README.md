@@ -5,7 +5,7 @@ Terminal tile presenter for structured markdown content.
 Navigate a hierarchy of sections → tiles → detail views. Everything — structure, titles, colors, borders, fills — is declared in markdown files. The renderer has zero domain knowledge.
 
 ```
-mosaic [content_dir]
+mosaic [content_dir | file.md]
 ```
 
 ---
@@ -21,8 +21,9 @@ Installs to `~/.local/bin/mosaic`. Requires Python 3.6+, Unix/Linux/macOS.
 ## Quick start
 
 ```bash
-mosaic                # runs built-in demo
-mosaic ~/my/docs      # your own content
+mosaic                   # runs built-in demo (content/ directory)
+mosaic ~/my/docs         # directory-based content
+mosaic notes.md          # single flat markdown file
 ```
 
 ---
@@ -99,6 +100,78 @@ The body has two sections separated by `---`:
 - After second `---`: full content (shown in detail view)
 
 If there's no `---` separator, all text is shown in detail but tile preview is empty.
+
+---
+
+## Flat-file mode
+
+Pass a single `.md` file instead of a directory. Headings become the navigation hierarchy.
+
+```
+mosaic notes.md
+```
+
+| heading level | role |
+|--------------|------|
+| `# H1` | App title (not a tile) |
+| `## H2` | Top-level tiles |
+| `### H3` | Sub-tiles under the H2 above |
+| `#### H4+` | Further nesting, as deep as needed |
+
+Leaf nodes (headings with no sub-headings) open as detail views. Non-leaf nodes drill into the next level.
+
+### Per-heading style
+
+Add an HTML comment on the **first line after the heading**:
+
+```markdown
+## Alerts
+<!-- style: RED; style.bg: BLACK; style.border: bold -->
+Preview text shown in tile.
+---
+Full detail content here.
+```
+
+The comment accepts the same fields as frontmatter: `style`, `style.fg`, `style.bg`, `style.fill`, `style.border`, `style.attrs`.
+
+### Preview vs detail
+
+Same separator as directory mode: `---` on its own line. Text before = tile preview; text after = detail view.
+
+### Example
+
+```markdown
+# My Notes
+
+## Projects
+<!-- style: CYAN; style.bg: BLACK -->
+Active work.
+
+### Website Redesign
+<!-- style: CYAN; style.bg: BLACK; style.border: bold -->
+Due next month.
+---
+# Website Redesign
+
+- wireframes done
+- awaiting content from marketing
+
+### API Migration
+<!-- style: YELLOW; style.bg: BLACK -->
+In progress.
+---
+# API Migration
+
+Migrating from v2 to v3 endpoints.
+
+## Reference
+<!-- style: MAGENTA; style.bg: BLACK; style.border: double -->
+Docs and links.
+---
+# Reference
+
+...
+```
 
 ---
 
@@ -253,6 +326,16 @@ The renderer replaces the entire body with the referenced file's content (frontm
 ---
 
 ## Creating your own content
+
+**Flat file** (simplest):
+
+```bash
+mosaic my-notes.md
+```
+
+Structure with `#` headings — see [Flat-file mode](#flat-file-mode) above.
+
+**Directory** (more control):
 
 1. Create a directory: `mkdir ~/my-mosaic`
 2. Create sections: `mkdir ~/my-mosaic/section-one`

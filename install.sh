@@ -17,13 +17,17 @@ if [ "$PY_VER" != "True" ]; then
     exit 1
 fi
 
-# install
+# install / update
 mkdir -p "$BIN"
-echo "→ downloading mosaic.py"
+if [ -f "$TARGET" ]; then
+    echo "→ updating mosaic"
+else
+    echo "→ installing mosaic"
+fi
 curl -fsSL "$REPO/mosaic.py" -o "$TARGET"
 chmod +x "$TARGET"
 
-echo "✓ installed: $TARGET"
+echo "✓ done: $TARGET"
 
 # PATH hint
 if ! echo "$PATH" | grep -q "$BIN"; then
