@@ -10,6 +10,22 @@ mosaic [content_dir | file.md]
 
 ---
 
+## Screenshots
+
+**Main view** — sections as tiles
+
+![Main view](docs/01-main.png)
+
+**Section view** — tiles inside a section
+
+![Section view](docs/02-section.png)
+
+**Detail view** — full markdown content
+
+![Detail view](docs/03-detail.png)
+
+---
+
 ## Install
 
 ```bash
